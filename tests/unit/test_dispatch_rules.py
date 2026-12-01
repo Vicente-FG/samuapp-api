@@ -6,6 +6,7 @@ import pytest
 
 from core.contracts import Involucrado, NivelAlerta, Siniestro
 from core.rules.dispatch_rules import (
+    _ambulancias_por_riesgo,
     estimar_riesgo_degradado,
     puntaje_degradado,
     recomendacion_degradada,
@@ -156,7 +157,7 @@ def test_rn08_el_minimo_de_ambulancias_es_uno() -> None:
 
 
 def test_rn01_ambulancias_segun_victimas_graves() -> None:
-    """RN-01: con 4 involucrados se despachan 4 ambulancias (una por persona)."""
+    """RN-01 con 4 involucrados: una ambulancia por persona."""
     recomendacion = recomendacion_modelo(0.65, 4.0, 4)
 
     assert recomendacion.ambulancias == 4
@@ -182,7 +183,7 @@ def test_alerta_hospitalaria_por_victimas_graves() -> None:
     assert recomendacion.ambulancias == 2
 
 
-# --- RN-11: dimensionamiento por involucradas ------------------------------
+# --- RN-11: dimensionamiento por involucradas y riesgo ----------------------
 
 
 def test_rn11_un_involucrado_no_recibe_tres_ambulancias() -> None:
@@ -206,12 +207,42 @@ def test_rn11_el_tope_recorta_un_dimensionamiento_imposible() -> None:
     assert "El tope de RN-11" in recomendacion.fundamento
 
 
+@pytest.mark.parametrize(
+    ("n_involucrados", "esperado"),
+    [(2, 1), (3, 2), (4, 2), (5, 3), (6, 3), (9, 5), (10, 5)],
+)
+def test_rn11_riesgo_bajo_despacha_la_mitad(
+    n_involucrados: int, esperado: int
+) -> None:
+    """Riesgo bajo (banda 0): la mitad de los involucrados, impares N+1."""
+    recomendacion = recomendacion_modelo(0.05, 0.10, n_involucrados)
+
+    assert recomendacion.nivel_alerta is NivelAlerta.ESTANDAR
+    assert recomendacion.ambulancias == esperado
+
+
 @pytest.mark.parametrize("n_involucrados", [1, 2, 3, 5, 10])
-def test_rn11_una_ambulancia_por_involucrado(n_involucrados: int) -> None:
-    """RN-11: el dimensionamiento sigue al número de personas involucradas."""
-    recomendacion = recomendacion_modelo(0.20, 0.5, n_involucrados)
+def test_rn11_riesgo_alto_despacha_una_por_involucrado(n_involucrados: int) -> None:
+    """Riesgo mayor: una ambulancia por persona involucrada."""
+    recomendacion = recomendacion_modelo(0.65, 0.50, n_involucrados)
 
     assert recomendacion.ambulancias == n_involucrados
+
+
+def test_rn11_las_victimas_graves_cercanas_forzan_una_por_involucrado() -> None:
+    """RN-11: si los involucrados se aproximan a las VG, una ambulancia cada uno."""
+    ambulancias, mitigado = _ambulancias_por_riesgo(2, 0, 1.4)
+
+    assert ambulancias == 2
+    assert mitigado is False
+
+
+def test_rn11_el_fundamento_explica_la_mitad_en_riesgo_bajo() -> None:
+    """El fundamento deja constancia del criterio aplicado."""
+    recomendacion = recomendacion_modelo(0.05, 0.10, 5)
+
+    assert recomendacion.ambulancias == 3
+    assert "Riesgo bajo: se despacha la mitad" in recomendacion.fundamento
 
 
 def test_rn11_no_modifica_el_nivel_de_alerta() -> None:
@@ -267,6 +298,7 @@ def test_rn07_el_helicoptero_se_mantiene_en_la_banda_maxima() -> None:
     [
         (0.412, 2.08, 3, 3),
         (0.05, 0.10, 1, 1),
+        (0.05, 0.10, 4, 2),
         (0.20, 0.50, 1, 1),
         (0.65, 4.00, 4, 4),
         (0.65, 4.00, 10, 10),

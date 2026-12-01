@@ -12,24 +12,35 @@ Reglas de negocio (documento de Etapa 3, §3.4):
 * **RN-08** El mínimo de ambulancias es siempre 1.
 * **RN-11** El número de ambulancias se acota a los involucrados registrados.
 
-**RN-11: el dimensionamiento considera a los involucrados.** El número de
-ambulancias no depende solo del pronóstico: depende de cuántas personas
-participan en el siniestro. Se combinan tres límites:
+**RN-11: el dimensionamiento considera a los involucrados y el riesgo.** El
+número de ambulancias no depende solo del pronóstico: depende de cuántas
+personas participan en el siniestro y de la magnitud del riesgo. Se combinan
+tres límites:
 
 * **base RN-01**: `max(1, floor(VG * 1,5))`, el número de víctimas graves
   anticipadas.
-* **piso de transporte**: al menos `ceil(n / PACIENTES_POR_AMBULANCIA)`
-  ambulancias, porque una UV transporta a un número limitado de pacientes.
+* **dimensionamiento por riesgo**:
+  * en **riesgo bajo** (banda 0: `P(fatal) < 10 %` y `VG < 0,3`) con varios
+    involucrados se despacha **la mitad**: `ceil(n / 2)`, es decir, en los
+    casos impares `N+1` (se redondea hacia arriba).
+  * en **riesgo mayor** se despacha **una ambulancia por persona
+    involucrada**, y lo mismo cuando **los involucrados se aproximan a las
+    víctimas graves** (`VG >= 0,7 * n`).
 * **techo**: a lo sumo `n` ambulancias, una por persona involucrada. No se
   puede evacuar a más personas de las que hay registradas.
 
-El resultado es `min(max(base, piso), techo)`, con el mínimo absoluto de 1
-(RN-08). Sin este acote, un siniestro de **un solo involvedor** con alta
-probabilidad de fatalidad pero pocas víctimas graves (por ejemplo, un
-camión pesado de madrugada en zona rural) recibía 3 ambulancias: el piso de
-la banda de riesgo se aplicaba sin mirar a los involucrados. Con RN-11 ese
-caso queda en 1 ambulancia, con paramédico y alerta hospitalaria si
-corresponde, que es lo que el despachador puede ejecutar.
+El resultado es `min(max(base, dimensionamiento), techo)`, con el mínimo
+absoluto de 1 (RN-08). Sin este acote, un siniestro de **un solo
+involucrado** con alta probabilidad de fatalidad pero pocas víctimas graves
+(por ejemplo, un camión pesado de madrugada en zona rural) recibía 3
+ambulancias: el piso de la banda de riesgo se aplicaba sin mirar a los
+involucrados. Con RN-11 ese caso queda en 1 ambulancia, con paramédico y
+alerta hospitalaria si corresponde, que es lo que el despachador puede
+ejecutar.
+
+Los umbrales viven en constantes (`PACIENTES_POR_AMBULANCIA_RIESGO_BAJO` y
+`FACTOR_VG_CERCANO`) para que el equipo pueda afinarlos con los datos
+operativos del SAMU en una etapa posterior.
 
 **Reconciliacion documentada de RN-02.** La tabla de reglas y el ejemplo del
 contrato de la API se contradicen: RN-02 habilita el helicoptero con
@@ -62,6 +73,7 @@ from core.features.taxonomy import TIPOS_PESADOS
 __all__ = [
     "FACTOR_AMBULANCIAS",
     "PACIENTES_POR_AMBULANCIA",
+    "PACIENTES_POR_AMBULANCIA_RIESGO_BAJO",
     "recomendacion_degradada",
     "recomendacion_modelo",
     "estimar_riesgo_degradado",
@@ -76,10 +88,18 @@ FACTOR_AMBULANCIAS = 1.5
 #: Mínimo absoluto de ambulancias en todo despacho (RN-08).
 AMBULANCIAS_MINIMAS = 1
 
-#: Pacientes que transporta una ambulancia (UV) en el dimensionamiento.
-#: El equipo acordo 1 paciente por ambulancia: cada persona involucrada
-#: viaja en su propia unidad.
+#: Pacientes por ambulancia en el despacho de riesgo alto: una ambulancia
+#: por persona involucrada (cada persona viaja en su propia unidad).
 PACIENTES_POR_AMBULANCIA = 1
+
+#: Pacientes por ambulancia en el despacho de riesgo bajo: se despacha la
+#: mitad de los involucrados, con redondeo hacia arriba (N+1 en los impares).
+PACIENTES_POR_AMBULANCIA_RIESGO_BAJO = 2
+
+#: Proporción de víctimas graves sobre los involucrados que se considera
+#: "casi todos los involucrados están graves": obliga a una ambulancia por
+#: persona involucrada aunque la banda de riesgo sea baja.
+FACTOR_VG_CERCANO = 0.7
 
 #: Ambulancias máximas por persona involucrada (RN-11): no se despacha más
 #: de una ambulancia por cada persona registrada en el siniestro.
@@ -191,28 +211,52 @@ def _techo_ambulancias(n_involucrados: int) -> int:
     )
 
 
-def _piso_transporte(n_involucrados: int) -> int:
-    """Piso de ambulancias de RN-11: capacidad de transporte de las UV."""
-    return max(
-        AMBULANCIAS_MINIMAS,
-        math.ceil(max(1, int(n_involucrados)) / PACIENTES_POR_AMBULANCIA),
-    )
+def _ambulancias_por_riesgo(
+    n_involucrados: int, banda: int, victimas_graves: float
+) -> tuple[int, bool]:
+    """Dimensionamiento por riesgo de RN-11.
+
+    En **riesgo bajo** (banda 0) con varios involucrados se despacha la
+    mitad, redondeando hacia arriba (N+1 en los impares). En riesgo mayor, o
+    cuando los involucrados se aproximan a las víctimas graves, se despacha
+    una ambulancia por persona involucrada.
+
+    Devuelve el número de ambulancias y si se aplicó la mitigación de riesgo
+    bajo.
+    """
+    n = max(1, int(n_involucrados))
+    vg_cerca = victimas_graves >= n * FACTOR_VG_CERCANO
+    if banda == 0 and not vg_cerca:
+        mitigado = True
+        return (
+            max(
+                AMBULANCIAS_MINIMAS,
+                math.ceil(n / PACIENTES_POR_AMBULANCIA_RIESGO_BAJO),
+            ),
+            mitigado,
+        )
+    return n, False
 
 
-def _dimensionar_ambulancias(base: int, n_involucrados: int) -> tuple[int, bool]:
+def _dimensionar_ambulancias(
+    base: int, n_involucrados: int, banda: int, victimas_graves: float
+) -> tuple[int, bool, bool]:
     """Dimensiona las ambulancias combinando RN-01 y RN-11.
 
-    Devuelve el número de ambulancias y si el techo de RN-11 recortó el
-    dimensionamiento pedido por RN-01.
+    Devuelve el número de ambulancias, si el techo de RN-11 recortó el
+    dimensionamiento y si se aplicó la mitigación de riesgo bajo.
     """
     techo = _techo_ambulancias(n_involucrados)
-    dimensionado = max(base, _piso_transporte(n_involucrados))
+    por_riesgo, mitigado = _ambulancias_por_riesgo(
+        n_involucrados, banda, victimas_graves
+    )
+    dimensionado = max(base, por_riesgo)
     ambulancias = max(AMBULANCIAS_MINIMAS, min(dimensionado, techo))
-    return ambulancias, dimensionado > techo
+    return ambulancias, dimensionado > techo, mitigado
 
 
 def _texto_dimensionamiento(
-    ambulancias: int, n_involucrados: int, recortado: bool
+    ambulancias: int, n_involucrados: int, recortado: bool, mitigado: bool
 ) -> str:
     """Explica en el fundamento como se dimensionaron las ambulancias."""
     palabra_ambulancia = "ambulancia" if ambulancias == 1 else "ambulancias"
@@ -222,6 +266,11 @@ def _texto_dimensionamiento(
         f" {verbo} {ambulancias} {palabra_ambulancia} "
         f"para {n_involucrados} {palabra_involucrado}."
     )
+    if mitigado and n_involucrados > 1:
+        texto += (
+            " Riesgo bajo: se despacha la mitad de los involucrados "
+            "(en los impares, N+1)."
+        )
     if recortado:
         texto += (
             " El tope de RN-11 (una ambulancia por persona involucrada) "
@@ -249,7 +298,9 @@ def recomendacion_modelo(
     banda = max(banda_p, banda_vg)
 
     base = max(AMBULANCIAS_MINIMAS, math.floor(victimas_graves * FACTOR_AMBULANCIAS))
-    ambulancias, recortado = _dimensionar_ambulancias(base, n_involucrados)
+    ambulancias, recortado, mitigado = _dimensionar_ambulancias(
+        base, n_involucrados, banda, victimas_graves
+    )
 
     paramedico = banda >= 1
     # RN-07 exige las dos condiciones (P(fatal) > 60 % y VG > 3,0) y ademas mas
@@ -267,7 +318,9 @@ def recomendacion_modelo(
         f"{_formatear_decimal(victimas_graves)} víctimas graves estimadas "
         f"({ETIQUETAS_BANDA_VG[banda_vg]})."
     )
-    fundamento += _texto_dimensionamiento(ambulancias, n_involucrados, recortado)
+    fundamento += _texto_dimensionamiento(
+        ambulancias, n_involucrados, recortado, mitigado
+    )
 
     return DispatchRecommendation(
         ambulancias=ambulancias,
@@ -334,7 +387,11 @@ def recomendacion_degradada(siniestro: Siniestro) -> DispatchRecommendation:
         nivel_alerta = NivelAlerta.ESTANDAR
         fundamento = "Modo degradado: sin factores de riesgo identificados."
 
-    ambulancias, recortado = _dimensionar_ambulancias(base, n_involucrados)
+    p_fatal, victimas_graves = estimar_riesgo_degradado(siniestro)
+    banda = max(_banda_p_fatal(p_fatal), _banda_vg(victimas_graves))
+    ambulancias, recortado, mitigado = _dimensionar_ambulancias(
+        base, n_involucrados, banda, victimas_graves
+    )
 
     return DispatchRecommendation(
         ambulancias=ambulancias,
@@ -343,7 +400,9 @@ def recomendacion_degradada(siniestro: Siniestro) -> DispatchRecommendation:
         alerta_hospital=alerta_hospital,
         fundamento=(
             fundamento
-            + _texto_dimensionamiento(ambulancias, n_involucrados, recortado)
+            + _texto_dimensionamiento(
+                ambulancias, n_involucrados, recortado, mitigado
+            )
         ),
         nivel_alerta=nivel_alerta,
     )
