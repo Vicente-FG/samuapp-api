@@ -10,6 +10,7 @@ Endpoints (contrato de §4.9 del documento de Etapa 3):
 | `/api/v1/predictions/{id}`                      | GET    | propietario, supervisor, admin |
 | `/api/v1/predictions/{id}/dispatch-sheet`       | GET    | propietario, supervisor    |
 | `/api/v1/predictions/{id}/dispatch-sheet/ack`   | POST   | operador, supervisor       |
+| `/api/v1/predictions/{id}/share`                | POST   | propietario, supervisor, admin |
 | `/api/v1/models/current`                        | GET    | todos                      |
 
 Los errores siguen el sobre `{"error": {"code", "message", "detalles"}}` con
@@ -29,6 +30,7 @@ from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as TimeoutFuturo
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Depends, FastAPI, Query, Request
@@ -51,9 +53,17 @@ from adapters.api.sesion import calcular_expiracion, crear_token_dev, semilla_us
 from adapters.api.settings import Settings, configurar_logging, contexto_trace_id
 from adapters.api.store import PredictionStore, RegistroPrediccion, hash_payload
 from adapters.api.usuarios import UsuariosStore
+from adapters.mail import (
+    ConfiguracionCorreo,
+    ErrorDeCorreo,
+    TransporteCorreo,
+    crear_transporte,
+)
+from adapters.mail.plantilla import componer_correo
 from core.contracts import (
     ConfirmacionEntregaPayload,
     DispatchRecommendation,
+    EnvioCorreoPayload,
     EstadoSaludPayload,
     ListadoPrediccionesPayload,
     ModeloActualPayload,
@@ -170,6 +180,33 @@ def _a_detalle_recomendacion(recomendacion: DispatchRecommendation) -> dict[str,
         "alertaHospital": recomendacion.alerta_hospital,
         "fundamento": recomendacion.fundamento,
     }
+
+
+def _enmascarar_correo(direccion: str) -> str:
+    """Enmascara un correo para publicarlo en la respuesta (`m***@dominio`)."""
+    local, _, dominio = direccion.partition("@")
+    if not dominio:
+        return "***"
+    inicial = local[:1] or "*"
+    return f"{inicial}***@{dominio}"
+
+
+def _configuracion_correo(configuracion: Settings) -> ConfiguracionCorreo:
+    """Extrae la configuracion de correo de los ajustes del servicio."""
+    return ConfiguracionCorreo(
+        transporte=configuracion.mail_transporte,
+        destino=configuracion.mail_destino,
+        remitente=configuracion.mail_remitente,
+        smtp_host=configuracion.mail_smtp_host,
+        smtp_puerto=configuracion.mail_smtp_puerto,
+        smtp_usuario=configuracion.mail_smtp_usuario,
+        smtp_contrasena=configuracion.mail_smtp_contrasena,
+        smtp_tls=configuracion.mail_smtp_tls,
+        api_url=configuracion.mail_api_url,
+        api_clave=configuracion.mail_api_clave,
+        api_formato=configuracion.mail_api_formato,
+        timeout_segundos=configuracion.mail_timeout_segundos,
+    )
 
 
 def _generar_hoja_despacho(registro: dict[str, Any]) -> str:
@@ -380,6 +417,8 @@ def crear_app(settings: Settings | None = None) -> FastAPI:
         app.state.verificador = verificador
         app.state.bundle = None
         app.state.error_artefactos = None
+        app.state.transporte_correo = None
+        app.state.error_correo = None
         app.state.semaforo_inferencia = threading.Semaphore(
             configuracion.max_concurrencia
         )
@@ -387,6 +426,23 @@ def crear_app(settings: Settings | None = None) -> FastAPI:
             max_workers=configuracion.max_concurrencia,
             thread_name_prefix="samuapp-inferencia",
         )
+
+        try:
+            app.state.transporte_correo = crear_transporte(_configuracion_correo(configuracion))
+            logger.info(
+                "Transporte de correo listo",
+                extra={
+                    "evento": "correo_inicializado",
+                    "transporte": configuracion.mail_transporte,
+                    "destinatario": _enmascarar_correo(configuracion.mail_destino),
+                },
+            )
+        except ErrorDeCorreo as exc:
+            app.state.error_correo = str(exc)
+            logger.warning(
+                "El correo al despachador no esta disponible",
+                extra={"evento": "correo_no_disponible", "detalle": str(exc)},
+            )
 
         try:
             app.state.bundle = registro_modelos.leer_actual()
@@ -996,6 +1052,123 @@ def crear_app(settings: Settings | None = None) -> FastAPI:
             },
         )
         return ConfirmacionEntregaPayload(**confirmacion)
+
+    @app.post(
+        "/api/v1/predictions/{prediction_id}/share",
+        response_model=EnvioCorreoPayload,
+        status_code=200,
+        tags=["predicciones"],
+    )
+    def compartir_con_despachador(
+        prediction_id: str,
+        request: Request,
+        usuario: Usuario = Depends(_usuario_actual),
+    ) -> JSONResponse:
+        """Genera y descarga un PDF con la información de la predicción.
+
+        Al hacer clic, el sistema crea un reporte en formato A4 con los datos
+        de la predicción mostrada en pantalla (probabilidad, víctimas, alerta,
+        recursos y fundamento) y dispara la descarga en el navegador del
+        usuario. No se envía correo electrónico.
+        """
+        almacen: PredictionStore = request.app.state.store
+        registro = almacen.obtener(prediction_id)
+        if registro is None:
+            raise ErrorApi("not-found", f"No existe la prediccion {prediction_id}.")
+        _exigir_permiso_de_lectura(usuario, registro)
+
+        # --- datos del registro ---
+        salida = registro.get("output") or {}
+        recomendacion = registro.get("recomendacion") or {}
+        entrada = (registro.get("input") or {}).get("data") or {}
+        involucrados = entrada.get("involucrados", [])
+
+        p_fatal = salida.get("pFatal")
+        victimas = salida.get("victimasGravesPred")
+        nivel = salida.get("nivelAlerta")
+        ambulancias = recomendacion.get("ambulancias")
+        paramedico = recomendacion.get("paramedico")
+        helicoptero = recomendacion.get("helicoptero")
+        alerta_hospital = recomendacion.get("alertaHospital")
+        fundamento = recomendacion.get("fundamento")
+
+        # --- trace & metadata ---
+        trace_id = registro.get("trace_id", "")
+        modelo = registro.get("model_version", "")
+        artefactos = registro.get("artifact_version", "")
+        codigo = registro.get("code_version", "")
+        modo = registro.get("mode", "")
+
+        # --- HTML del contenido del PDF ---
+        def e(valor):
+            import html
+            return html.escape(str(valor)) if valor is not None else "No informado"
+
+        html_content = f"""
+        <!DOCTYPE html>
+        <html lang="es">
+        <head>
+          <meta charset="utf-8">
+          <title>Reporte de Prediccion SAMUAPP</title>
+          <style>
+            body {{ font-family: Arial, Helvetica, sans-serif; margin: 20px; padding: 20px; background: #ffffff; color: #000000; font-size: 12px; }}
+            h1 {{ color: #000000; font-weight: bold; font-size: 20px; margin: 0 0 10px 0; }}
+            h2 {{ color: #000000; font-weight: bold; font-size: 14px; margin: 12px 0 6px 0; }}
+            .dato {{ margin: 0.5rem 0; }}
+            table {{ border-collapse: collapse; width: 100%; }}
+            th, td {{ border: 1px solid #dee2e6; padding: 0.5rem; color: #000000; }}
+            th {{ background: #f1f3f4; }}
+            .firma {{ margin-top: 2rem; font-size: 10px; color: #000000; }}
+            @media print {{ body {{ background: #ffffff; color: #000000; margin: 20px; padding: 20px; }} }}
+          </style>
+        </head>
+        <body>
+          <h1>Reporte de Prediccion - SAMUAPP</h1>
+
+          <div class="dato"><strong>Prediccion ID:</strong> {e(registro.get('prediction_id'))}</div>
+          <div class="dato"><strong>Fecha y hora:</strong> {e(registro.get('created_at'))}</div>
+          <div class="dato"><strong>Comuna:</strong> {e(entrada.get('comuna'))}</div>
+          <div class="dato"><strong>Region:</strong> {e(entrada.get('region'))}</div>
+          <div class="dato"><strong>Urbano:</strong> {e('Si' if entrada.get('urbano') else 'No')}</div>
+
+          <hr>
+          <h2>Resultado del modelo</h2>
+          <table>
+            <tr><th>Probabilidad de fatalidad</th><td>{e(p_fatal)}</td></tr>
+            <tr><th>Victimas graves estimadas</th><td>{e(victimas)}</td></tr>
+            <tr><th>Nivel de alerta</th><td>{e(nivel)}</td></tr>
+          </table>
+
+          <h2>Recursos recomendados</h2>
+          <table>
+            <tr><th>Ambulancias</th><td>{e(ambulancias)}</td></tr>
+            <tr><th>Paramedico</th><td>{'Si' if paramedico else 'No'}</td></tr>
+            <tr><th>Helicoptero</th><td>{'Si' if helicoptero else 'No'}</td></tr>
+            <tr><th>Alerta hospitalaria</th><td>{'Si' if alerta_hospital else 'No'}</td></tr>
+          </table>
+
+          <p class="fondo" style="margin-top: 2rem; font-size: 0.8em; color: #000000;">
+            La presente recomendacion es un apoyo a la decision del operador y no
+            reemplaza el juicio clinico ni el protocolo de despacho.
+          </p>
+
+          <div class="firma">
+            <strong>Generado:</strong> {e(trace_id)} | Modelo: {e(modelo)} | Version: {e(codigo)}
+          </div>
+        </body>
+        </html>
+        """
+
+        # --- respuesta JSON con HTML para que el frontend genere el PDF ---
+        return JSONResponse(
+            status_code=200,
+            content={
+                "html": html_content,
+                "prediction_id": prediction_id,
+                "accion": "generar_pdf",
+            },
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
     return app
 

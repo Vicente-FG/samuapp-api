@@ -325,3 +325,63 @@ def test_modo_degradado_responde_200_sin_artefactos(
     assert cuerpo["mode"] == "degradado"
     assert 0.0 <= cuerpo["pFatal"] <= 1.0
     assert cuerpo["recomendacion"]["ambulancias"] >= 1
+
+
+def _crear_prediccion(cliente: TestClient, token: str = TOKEN_OPERADOR) -> str:
+    """Crea una prediccion y devuelve su identificador."""
+    respuesta = cliente.post(
+        "/api/v1/predictions", json=PAYLOAD_EJEMPLO, headers=_cabeceras(token)
+    )
+    assert respuesta.status_code == 200, respuesta.text
+    return str(respuesta.json()["predictionId"])
+
+
+def test_compartir_prediccion_con_el_despachador(cliente: TestClient) -> None:
+    """POST /predictions/{id}/share genera el reporte PDF de la prediccion."""
+    prediction_id = _crear_prediccion(cliente)
+
+    respuesta = cliente.post(
+        f"/api/v1/predictions/{prediction_id}/share", headers=_cabeceras()
+    )
+
+    assert respuesta.status_code == 200, respuesta.text
+    cuerpo = respuesta.json()
+    assert cuerpo["accion"] == "generar_pdf"
+    assert cuerpo["prediction_id"] == prediction_id
+    assert isinstance(cuerpo["html"], str) and len(cuerpo["html"]) > 0
+    # El HTML del reporte incluye la identificacion de la prediccion.
+    assert prediction_id in cuerpo["html"]
+
+
+def test_compartir_prediccion_inexistente_responde_404(cliente: TestClient) -> None:
+    """Compartir una prediccion que no existe devuelve `not-found`."""
+    respuesta = cliente.post(
+        "/api/v1/predictions/pr_NOEXISTE/share", headers=_cabeceras()
+    )
+
+    assert respuesta.status_code == 404
+    assert respuesta.json()["error"]["code"] == "not-found"
+
+
+def test_compartir_prediccion_ajena_responde_403(cliente: TestClient) -> None:
+    """Un operador no puede compartir la prediccion de otro operador."""
+    prediction_id = _crear_prediccion(cliente)
+    otro_operador = "dev:operador:otro-operador"
+
+    respuesta = cliente.post(
+        f"/api/v1/predictions/{prediction_id}/share",
+        headers=_cabeceras(otro_operador),
+    )
+
+    assert respuesta.status_code == 403
+    assert respuesta.json()["error"]["code"] == "permission-denied"
+
+
+def test_compartir_prediccion_exige_token(cliente: TestClient) -> None:
+    """Sin cabecera Authorization la comparticion responde 401."""
+    prediction_id = _crear_prediccion(cliente)
+
+    respuesta = cliente.post(f"/api/v1/predictions/{prediction_id}/share")
+
+    assert respuesta.status_code == 401
+    assert respuesta.json()["error"]["code"] == "unauthenticated"

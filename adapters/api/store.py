@@ -63,10 +63,24 @@ CREATE TABLE IF NOT EXISTS entregas (
 )
 """
 
+ESQUEMA_ENVIOS_CORREO = """
+CREATE TABLE IF NOT EXISTS envios_correo (
+    envio_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    prediction_id TEXT NOT NULL,
+    enviado_por   TEXT NOT NULL,
+    destinatario  TEXT NOT NULL,
+    transporte    TEXT NOT NULL,
+    enviado_en    TEXT NOT NULL,
+    mensaje_id    TEXT,
+    FOREIGN KEY (prediction_id) REFERENCES predicciones (prediction_id)
+)
+"""
+
 INDICES = (
     "CREATE INDEX IF NOT EXISTS idx_predicciones_operador ON predicciones (operator_uid)",
     "CREATE INDEX IF NOT EXISTS idx_predicciones_comuna ON predicciones (comuna)",
     "CREATE INDEX IF NOT EXISTS idx_predicciones_created ON predicciones (created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_envios_prediccion ON envios_correo (prediction_id)",
 )
 
 
@@ -133,6 +147,7 @@ class PredictionStore:
         with self._conectar() as conexion:
             conexion.execute(ESQUEMA_PREDICCIONES)
             conexion.execute(ESQUEMA_ENTREGAS)
+            conexion.execute(ESQUEMA_ENVIOS_CORREO)
             for indice in INDICES:
                 conexion.execute(indice)
         logger.info(
@@ -194,6 +209,41 @@ class PredictionStore:
             "ackAt": ack_at,
             "ackBy": ack_by,
         }
+
+    def registrar_envio(
+        self,
+        prediction_id: str,
+        *,
+        enviado_por: str,
+        destinatario: str,
+        transporte: str,
+        enviado_en: str,
+        mensaje_id: str | None = None,
+    ) -> int:
+        """Registra un envio de correo al despachador (HU-04).
+
+        Devuelve el identificador autonumerico del envio. Se guarda como
+        auditoria: permite saber cuantas veces y cuando se compartio una
+        prediccion, sin duplicar el contenido del correo.
+        """
+        with self._conectar() as conexion:
+            cursor = conexion.execute(
+                """
+                INSERT INTO envios_correo (
+                    prediction_id, enviado_por, destinatario, transporte,
+                    enviado_en, mensaje_id
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    prediction_id,
+                    enviado_por,
+                    destinatario,
+                    transporte,
+                    enviado_en,
+                    mensaje_id,
+                ),
+            )
+            return int(cursor.lastrowid or 0)
 
     # --- lectura -------------------------------------------------------------
 

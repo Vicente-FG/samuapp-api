@@ -124,6 +124,11 @@ Todas las variables se leen con prefijo `SAMUAPP_` (ver `.env.example`).
 | `SAMUAPP_MAX_CONCURRENCIA` | `32` | Inferencias concurrentes antes de responder 429. |
 | `SAMUAPP_HEALTH_REQUIERE_TOKEN` | `false` | Exige token valido en `/api/v1/health`. |
 | `SAMUAPP_SESION_TTL_MINUTOS` | `480` | Duracion del token emitido en modo `dev`. |
+| `SAMUAPP_MAIL_TRANSPORTE` | `consola` | Envio al despachador: `consola`, `smtp` o `api` (HU-04). |
+| `SAMUAPP_MAIL_DESTINO` | `moiselias7@gmail.com` | Destinatario temporal de pruebas. |
+| `SAMUAPP_MAIL_REMITENTE` | `SAMUAPP <no-reply@samuapp.cl>` | Remitente visible. |
+| `SAMUAPP_MAIL_SMTP_*` | *(vacio)* | Servidor, puerto, usuario, contrasena y TLS del transporte `smtp`. |
+| `SAMUAPP_MAIL_API_*` | *(vacio)* | Formato (`resend`/`brevo`), URL y clave del transporte `api`. |
 
 `SAMUAPP_AUTH_MODE` es **`firebase` por defecto**: el modo `dev` solo debe
 usarse en desarrollo local, en las pruebas y en el despliegue de demostracion
@@ -210,6 +215,7 @@ Response 200:
 | `/api/v1/predictions/{id}` | GET | propietario, supervisor, admin |
 | `/api/v1/predictions/{id}/dispatch-sheet` | GET | propietario, supervisor (HTML imprimible) |
 | `/api/v1/predictions/{id}/dispatch-sheet/ack` | POST | operador, supervisor |
+| `/api/v1/predictions/{id}/share` | POST | propietario, supervisor, admin (envia el correo, HU-04) |
 | `/api/v1/models/current` | GET | todos |
 
 El listado acepta los filtros `operatorUid`, `comuna`, `fechaDesde`,

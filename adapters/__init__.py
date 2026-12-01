@@ -5,6 +5,7 @@ contiene los adaptadores que conectan el dominio con el mundo exterior:
 
 * `adapters.api` -> API REST (FastAPI), autenticación, configuración y
   persistencia en SQLite.
+* `adapters.mail` -> envio de la prediccion al despachador (HU-04).
 """
 
-__all__ = ["api"]
+__all__ = ["api", "mail"]
