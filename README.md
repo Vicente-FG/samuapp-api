@@ -660,7 +660,12 @@ fallback de `public/_redirects` resuelven el enrutado del lado del cliente.
    ejemplo del contrato se conserva porque su payload tiene 3 involucradas.
    Los umbrales de riesgo bajo (banda efectiva 0) y de victimas graves
    cercanas (`VG >= 0,7 * n`) quedan en constantes ajustables, pendientes de
-   validar con los datos operativos del SAMU.
+   validar con los datos operativos del SAMU. El equipo acordo (2026-12-01)
+   mantener el umbral de riesgo bajo en la banda efectiva 0. Conviene
+   validar con el equipo de ciencia de datos que esa franja es estrecha: con
+   el modelo publicado P(fatal) no es monotona en el numero de involucradas
+   y, en los escenarios medidos, la banda 0 se alcanza solo con 4
+   involucradas (p = 0,019) y no con 1, 2, 3, 5, 6, 7 ni 8.
 8. **`TIPOS_PESADOS`.** Se sigue el conjunto del enunciado; la SPA usa uno
    distinto (incluye `Fuga` y excluye `Camioneta`).
 9. **Campos de cada involvedor.** `sexo`, `edad` y `tipo` son obligatorios en
