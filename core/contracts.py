@@ -312,6 +312,24 @@ class ConfirmacionEntregaPayload(BaseModel):
     ack_by: str = Field(alias="ackBy")
 
 
+class EnvioCorreoPayload(BaseModel):
+    """Respuesta de `POST /api/v1/predictions/{id}/share` (HU-04).
+
+    `enviado` indica si el transporte acepto el mensaje. El destinatario se
+    devuelve enmascarado para no exponer la direccion completa en el cliente.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    prediction_id: str = Field(alias="predictionId")
+    enviado: bool
+    destinatario: str
+    transporte: str
+    enviado_en: str = Field(alias="enviadoEn")
+    mensaje_id: str | None = Field(default=None, alias="mensajeId")
+    envio_id: int | None = Field(default=None, alias="envioId")
+
+
 class Rol(str, Enum):
     """Roles del modelo de control de acceso (§4.10)."""
 

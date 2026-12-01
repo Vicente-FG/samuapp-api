@@ -55,6 +55,9 @@ CAMPOS_EXTRA: tuple[str, ...] = (
     "region",
     "detalle",
     "rol",
+    "destinatario",
+    "transporte",
+    "mail_message_id",
 )
 
 
@@ -144,6 +147,34 @@ class Settings(BaseSettings):
     max_concurrencia: int = 32
     #: Exige un token valido para consultar el endpoint de salud.
     health_requiere_token: bool = False
+
+    # --- correo (HU-04) -----------------------------------------------------
+    #: Transporte de correo: `consola` (no envia), `smtp` o `api` (HTTPS).
+    mail_transporte: Literal["consola", "smtp", "api"] = "consola"
+    #: Destinatario del despachador. Valor temporal de pruebas por defecto.
+    mail_destino: str = "moiselias7@gmail.com"
+    #: Remitente que vera el destinatario.
+    mail_remitente: str = "SAMUAPP <no-reply@samuapp.cl>"
+    #: Prefijo del asunto de los correos.
+    mail_asunto_prefijo: str = "SAMUAPP"
+    #: Servidor SMTP (solo transporte `smtp`).
+    mail_smtp_host: str = ""
+    #: Puerto SMTP: 587 (STARTTLS) o 465 (TLS implicito).
+    mail_smtp_puerto: int = 587
+    #: Usuario SMTP (solo transporte `smtp`).
+    mail_smtp_usuario: str = ""
+    #: Contrasena o clave de aplicacion SMTP (solo transporte `smtp`).
+    mail_smtp_contrasena: str = ""
+    #: Activa STARTTLS en el transporte `smtp`.
+    mail_smtp_tls: bool = True
+    #: URL de la API del proveedor (vacio usa la URL del formato).
+    mail_api_url: str = ""
+    #: Clave de la API del proveedor (solo transporte `api`).
+    mail_api_clave: str = ""
+    #: Formato de la API: `resend` o `brevo`.
+    mail_api_formato: Literal["resend", "brevo"] = "resend"
+    #: Timeout de la operacion de envio, en segundos.
+    mail_timeout_segundos: float = 10.0
 
     @property
     def origenes_cors(self) -> list[str]:
