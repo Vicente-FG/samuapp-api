@@ -44,7 +44,7 @@ backend-staging/
 |   |   |-- bundle.py             # ModelBundle: carga y verificacion SHA-256
 |   |   `-- registry.py           # interfaz ModelRegistry + implementacion local
 |   `-- rules/
-|       `-- dispatch_rules.py     # RN-01..RN-08 + modo degradado
+|       `-- dispatch_rules.py     # RN-01..RN-11 + modo degradado
 |-- adapters/
 |   `-- api/
 |       |-- main.py               # aplicacion FastAPI y rutas
@@ -188,7 +188,7 @@ Response 200:
     "paramedico": true,
     "helicoptero": false,
     "alertaHospital": true,
-    "fundamento": "P(fatal) 41,2 % (30–60 %) y 2,1 víctimas graves estimadas (1,0–3,0)."
+    "fundamento": "P(fatal) 41,2 % (30–60 %) y 2,1 víctimas graves estimadas (1,0–3,0). Se despachan 3 ambulancias para 3 involucrados."
   },
   "modelVersion": "lgb_es_fatal_1_26M@2026-08-22",
   "artifactVersion": "encodings@2026-08-22",
@@ -353,12 +353,38 @@ En produccion **no se recalcula**: se lee del artefacto congelado.
 | RN-06 | `30-60 %` y `VG 1,0-3,0` -> alerta hospitalaria |
 | RN-07 | `> 60 %` y `VG > 3,0` -> helicoptero + multiple ambulancias |
 | RN-08 | El minimo de ambulancias es siempre 1 |
+| RN-11 | El numero de ambulancias se acota a los involucrados registrados |
 
 La banda efectiva de riesgo se calcula de forma independiente para la
 probabilidad de fatalidad y para las victimas graves, y se toma **la mas
 severa**: ante un cubinamiento el despacho es conservador. La banda fija el
 nivel de alerta, el paramedico y el helicoptero; el numero de ambulancias
-combina el piso de la banda con la formula RN-01, con el minimo de RN-08.
+lo gobierna RN-11.
+
+### RN-11: dimensionamiento por numero de involucrados
+
+El numero de ambulancias no depende solo del pronostico: depende de
+cuantas personas participan en el siniestro. Se combinan tres limites:
+
+| Limite | Valor | Motivo |
+| --- | --- | --- |
+| Base RN-01 | `max(1, floor(VG * 1,5))` | victimas graves anticipadas |
+| Piso de transporte | `ceil(n / 1)` | una UV por persona (capacidad acordada) |
+| Techo | `n` | no se evacua a mas personas de las registradas |
+
+El resultado es `min(max(base, piso), techo)`, con el minimo absoluto de 1
+(RN-08). **Sin este acote, un siniestro de un solo involvedor recibia 3
+ambulancias y hasta un helicoptero**: el piso por banda de riesgo se aplicaba
+sin mirar a los involucrados. Medido con el modelo publicado, un camion
+pesado de madrugada en zona rural predice `P(fatal) 0,63` y `VG 0,18` (casi
+ninguna victima grave) y aun asi recibia 3 ambulancias. Con RN-11 ese caso
+queda en 1 ambulancia, con paramedico y alerta hospitalaria si corresponde.
+
+Como la capacidad acordada es de **1 paciente por ambulancia**, el piso de
+transporte coincide con el techo y el conteo queda determinado por el numero
+de involucrados; RN-01 sigue determinando el nivel de alerta, el paramedico y
+el helicoptero. Para devolver peso a la severidad en el conteo basta cambiar
+`PACIENTES_POR_AMBULANCIA` en `core/rules/dispatch_rules.py`.
 
 > **Reconciliacion de RN-02 (pendiente de revision).** La tabla de reglas del
 > documento y el ejemplo del contrato se contradicen: RN-02 habilita el
@@ -367,6 +393,18 @@ combina el piso de la banda con la formula RN-01, con el minimo de RN-08.
 > criterio de RN-07, que reserva el helicoptero para la banda maxima, porque
 > es el unico coherente con el ejemplo de §4.9 y con la SPA, que nunca envia
 > helicoptero en la banda intermedia. Hay que decidirlo con el equipo.
+>
+> La implementacion resuelve el helicoptero con la **conjuncion** de RN-07
+> (`P(fatal) > 60 %` **y** `VG > 3,0`) y exige ademas **mas de un
+> involvedor**: un helicoptero para un accidentado unico no se justifica. La
+> banda efectiva, en cambio, conserva la semantica "maximo de las dos" porque
+> gobierna el nivel de alerta.
+>
+> La implementacion resuelve el helicoptero con la **conjuncion** de RN-07
+> (`P(fatal) > 60 %` **y** `VG > 3,0`) y exige ademas **mas de un
+> involvedor**: un helicoptero para un accidentado unico no se justifica. La
+> banda efectiva, en cambio, conserva la semantica "maximo de las dos" porque
+> gobierna el nivel de alerta.
 
 ### Modo degradado
 
@@ -377,8 +415,9 @@ cuyo caso responde 200 con `mode: "degradado"`.
 La recomendacion degradada es un piso de seguridad, no un sustituto del modelo.
 Su puntaje suma: rural (+2), madrugada 02:00-06:59 (+2), evening 18:00-21:59
 (+1), vehiculo pesado (+2) e involvedor de 75 años o mas (+1). Con puntaje
-`>= 5` se exige alerta hospitalaria (3 ambulancias), con `>= 3` despacho
-reforzado (2 ambulancias) y en el resto despacho estandar (1 ambulancia).
+`>= 5` se exige alerta hospitalaria, con `>= 3` despacho reforzado y en el resto
+despacho estandar. El numero de ambulancias aplica el mismo acote de RN-11:
+una ambulancia por persona involucrada, con el minimo de RN-08.
 
 `TIPOS_PESADOS = {Camion, Tracto, Bus, Minibus, Camioneta, Maquinaria,
 Tractor}`. La decision esta documentada en `core/features/taxonomy.py`:
@@ -604,9 +643,12 @@ fallback de `public/_redirects` resuelven el enrutado del lado del cliente.
    convencion antes.
 6. **Bandas de riesgo.** La banda efectiva es el maximo entre la banda de
    `pFatal` y la de victimas graves. El documento no define el cubinamiento.
-7. **Ambulancias por banda.** La banda "alerta hospitalaria" tiene un piso de
-   3 ambulancias (RN-01 puro daria 1 con `VG = 1,2`). Es lo que reproduce el
-   ejemplo del contrato.
+7. **Ambulancias por banda (resuelto con RN-11).** El piso de 3 ambulancias
+   de la banda "alerta hospitalaria" sobre-dimensionaba los siniestros de
+   pocas personas: un solo involvedor recibia 3 ambulancias y hasta un
+   helicoptero. Se sustituyo por RN-11 (dimensionamiento por numero de
+   involucradas) y por la conjuncion de RN-07 para el helicoptero. El ejemplo
+   del contrato se conserva porque su payload tiene 3 involucradas.
 8. **`TIPOS_PESADOS`.** Se sigue el conjunto del enunciado; la SPA usa uno
    distinto (incluye `Fuga` y excluye `Camioneta`).
 9. **Campos de cada involvedor.** `sexo`, `edad` y `tipo` son obligatorios en

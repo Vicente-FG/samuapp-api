@@ -778,7 +778,9 @@ def crear_app(settings: Settings | None = None) -> FastAPI:
             p_fatal, victimas_graves, caracteristicas = _ejecutar_inferencia(
                 request, payload.data
             )
-            recomendacion = recomendacion_modelo(p_fatal, victimas_graves)
+            recomendacion = recomendacion_modelo(
+                p_fatal, victimas_graves, len(payload.data.involucrados)
+            )
             modo = ModoPrediccion.MODELO
             model_version = bundle.model_version
             artifact_version = bundle.artifact_version

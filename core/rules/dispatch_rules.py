@@ -1,4 +1,4 @@
-"""Motor de reglas de despacho: RN-01..RN-08 y modo degradado.
+"""Motor de reglas de despacho: RN-01..RN-11 y modo degradado.
 
 Reglas de negocio (documento de Etapa 3, §3.4):
 
@@ -10,6 +10,26 @@ Reglas de negocio (documento de Etapa 3, §3.4):
 * **RN-06** `30-60 %` y `VG 1,0-3,0` -> alerta hospitalaria, preparar equipo quirúrgico.
 * **RN-07** `> 60 %` y `VG > 3,0` -> despachar helicoptero + multiple ambulancias.
 * **RN-08** El mínimo de ambulancias es siempre 1.
+* **RN-11** El número de ambulancias se acota a los involucrados registrados.
+
+**RN-11: el dimensionamiento considera a los involucrados.** El número de
+ambulancias no depende solo del pronóstico: depende de cuántas personas
+participan en el siniestro. Se combinan tres límites:
+
+* **base RN-01**: `max(1, floor(VG * 1,5))`, el número de víctimas graves
+  anticipadas.
+* **piso de transporte**: al menos `ceil(n / PACIENTES_POR_AMBULANCIA)`
+  ambulancias, porque una UV transporta a un número limitado de pacientes.
+* **techo**: a lo sumo `n` ambulancias, una por persona involucrada. No se
+  puede evacuar a más personas de las que hay registradas.
+
+El resultado es `min(max(base, piso), techo)`, con el mínimo absoluto de 1
+(RN-08). Sin este acote, un siniestro de **un solo involvedor** con alta
+probabilidad de fatalidad pero pocas víctimas graves (por ejemplo, un
+camión pesado de madrugada en zona rural) recibía 3 ambulancias: el piso de
+la banda de riesgo se aplicaba sin mirar a los involucrados. Con RN-11 ese
+caso queda en 1 ambulancia, con paramédico y alerta hospitalaria si
+corresponde, que es lo que el despachador puede ejecutar.
 
 **Reconciliacion documentada de RN-02.** La tabla de reglas y el ejemplo del
 contrato de la API se contradicen: RN-02 habilita el helicoptero con
@@ -19,6 +39,12 @@ reserva el helicoptero para la banda máxima (`P(fatal) > 60 %` y `VG > 3,0`),
 porque es el único que resulta coherente con el ejemplo publicado en §4.9 del
 documento y con la SPA, que nunca envia helicoptero en la banda intermedia.
 Queda anotado en el README para la revision del equipo.
+
+La implementacion anterior resolvia el helicoptero con `banda >= 3`, donde la
+banda efectiva es el maximo de las dos: eso es una semantica **OR** que
+dispara el helicoptero con `P(fatal) > 60 %` aunque las victimas graves sean
+casi cero. Se corrige a la conjuncion de RN-07 y se exige ademas **mas de un
+involucrado**: un helicoptero para un accidentado unico no se justifica.
 
 **Banda efectiva.** La banda de riesgo se calcula de forma independiente para
 la probabilidad de fatalidad y para las victimas graves, y se toma la más
@@ -35,6 +61,7 @@ from core.features.taxonomy import TIPOS_PESADOS
 
 __all__ = [
     "FACTOR_AMBULANCIAS",
+    "PACIENTES_POR_AMBULANCIA",
     "recomendacion_degradada",
     "recomendacion_modelo",
     "estimar_riesgo_degradado",
@@ -49,10 +76,14 @@ FACTOR_AMBULANCIAS = 1.5
 #: Mínimo absoluto de ambulancias en todo despacho (RN-08).
 AMBULANCIAS_MINIMAS = 1
 
-#: Ambulancias mínimas por banda de riesgo (0 estándar, 1 reforzado,
-#: 2 alerta hospitalaria, 3 alerta máxima). El piso de la banda 2 reproduce
-#: el ejemplo contractual del documento (3 ambulancias con VG 2,08).
-AMBULANCIAS_MINIMAS_POR_BANDA: tuple[int, ...] = (1, 1, 3, 3)
+#: Pacientes que transporta una ambulancia (UV) en el dimensionamiento.
+#: El equipo acordo 1 paciente por ambulancia: cada persona involucrada
+#: viaja en su propia unidad.
+PACIENTES_POR_AMBULANCIA = 1
+
+#: Ambulancias máximas por persona involucrada (RN-11): no se despacha más
+#: de una ambulancia por cada persona registrada en el siniestro.
+AMBULANCIAS_MAXIMAS_POR_INVOLUCRADO = 1
 
 # --- RN-04, RN-05, RN-06, RN-07 ----------------------------------------------
 
@@ -152,28 +183,80 @@ def _nivel_alerta(banda: int) -> NivelAlerta:
     return NivelAlerta.ALERTA_HOSPITAL
 
 
-def recomendacion_modelo(p_fatal: float, victimas_graves: float) -> DispatchRecommendation:
+def _techo_ambulancias(n_involucrados: int) -> int:
+    """Techo de ambulancias de RN-11: una por persona involucrada."""
+    return max(
+        AMBULANCIAS_MINIMAS,
+        int(n_involucrados) * AMBULANCIAS_MAXIMAS_POR_INVOLUCRADO,
+    )
+
+
+def _piso_transporte(n_involucrados: int) -> int:
+    """Piso de ambulancias de RN-11: capacidad de transporte de las UV."""
+    return max(
+        AMBULANCIAS_MINIMAS,
+        math.ceil(max(1, int(n_involucrados)) / PACIENTES_POR_AMBULANCIA),
+    )
+
+
+def _dimensionar_ambulancias(base: int, n_involucrados: int) -> tuple[int, bool]:
+    """Dimensiona las ambulancias combinando RN-01 y RN-11.
+
+    Devuelve el número de ambulancias y si el techo de RN-11 recortó el
+    dimensionamiento pedido por RN-01.
+    """
+    techo = _techo_ambulancias(n_involucrados)
+    dimensionado = max(base, _piso_transporte(n_involucrados))
+    ambulancias = max(AMBULANCIAS_MINIMAS, min(dimensionado, techo))
+    return ambulancias, dimensionado > techo
+
+
+def _texto_dimensionamiento(
+    ambulancias: int, n_involucrados: int, recortado: bool
+) -> str:
+    """Explica en el fundamento como se dimensionaron las ambulancias."""
+    palabra_ambulancia = "ambulancia" if ambulancias == 1 else "ambulancias"
+    palabra_involucrado = "involucrado" if n_involucrados == 1 else "involucrados"
+    verbo = "Se despacha" if ambulancias == 1 else "Se despachan"
+    texto = (
+        f" {verbo} {ambulancias} {palabra_ambulancia} "
+        f"para {n_involucrados} {palabra_involucrado}."
+    )
+    if recortado:
+        texto += (
+            " El tope de RN-11 (una ambulancia por persona involucrada) "
+            "limita el dimensionamiento."
+        )
+    return texto
+
+
+def recomendacion_modelo(
+    p_fatal: float, victimas_graves: float, n_involucrados: int
+) -> DispatchRecommendation:
     """Recomendacion de despacho a partir de la prediccion del modelo.
 
-    Aplica RN-01..RN-08: la banda efectiva de riesgo gobierna el nivel de
-    alerta, el paramédico y el helicoptero; el número de ambulancias combina
-    el piso de la banda con la fórmula RN-01, con el mínimo absoluto de RN-08.
+    Aplica RN-01..RN-11: la banda efectiva de riesgo gobierna el nivel de
+    alerta, el paramedico y el helicoptero; el numero de ambulancias combina
+    la formula RN-01 con el dimensionamiento por involucrados de RN-11, que
+    es lo que impide sobre-dimensionar un siniestro de una sola persona.
     """
     p_fatal = max(0.0, min(1.0, float(p_fatal)))
     victimas_graves = max(0.0, float(victimas_graves))
+    n_involucrados = max(1, int(n_involucrados))
 
     banda_p = _banda_p_fatal(p_fatal)
     banda_vg = _banda_vg(victimas_graves)
     banda = max(banda_p, banda_vg)
 
-    ambulancias = max(
-        AMBULANCIAS_MINIMAS_POR_BANDA[banda],
-        math.floor(victimas_graves * FACTOR_AMBULANCIAS),
-    )
-    ambulancias = max(ambulancias, AMBULANCIAS_MINIMAS)
+    base = max(AMBULANCIAS_MINIMAS, math.floor(victimas_graves * FACTOR_AMBULANCIAS))
+    ambulancias, recortado = _dimensionar_ambulancias(base, n_involucrados)
 
     paramedico = banda >= 1
-    helicoptero = banda >= 3
+    # RN-07 exige las dos condiciones (P(fatal) > 60 % y VG > 3,0) y ademas mas
+    # de un involucrado: un helicoptero para un accidentado unico no se
+    # justifica. La banda efectiva usa la semantica "maximo de las dos", que
+    # aqui seria una "o" y dispararia el helicoptero sin victimas graves.
+    helicoptero = banda_p >= 3 and banda_vg >= 3 and n_involucrados >= 2
     # RN-03 (`VG > 0,5`) mas la banda efectiva: el nivel de alerta y la
     # alerta hospitalaria nunca se contradicen.
     alerta_hospital = banda >= 2 or victimas_graves > UMBRAL_ALERTA_HOSPITAL
@@ -184,6 +267,7 @@ def recomendacion_modelo(p_fatal: float, victimas_graves: float) -> DispatchReco
         f"{_formatear_decimal(victimas_graves)} víctimas graves estimadas "
         f"({ETIQUETAS_BANDA_VG[banda_vg]})."
     )
+    fundamento += _texto_dimensionamiento(ambulancias, n_involucrados, recortado)
 
     return DispatchRecommendation(
         ambulancias=ambulancias,
@@ -221,38 +305,47 @@ def recomendacion_degradada(siniestro: Siniestro) -> DispatchRecommendation:
 
     Es un piso de seguridad, no un sustituto del modelo: no usa ninguna
     prediccion learned y por eso no debe presentarse como resultado del
-    sistema predictivo.
+    sistema predictivo. El numero de ambulancias aplica el mismo acote por
+    involucradas de RN-11 que el modo con modelo, para que el piso de
+    seguridad no sobre-dimensione un siniestro de una sola persona.
     """
     puntaje = puntaje_degradado(siniestro)
+    n_involucrados = len(siniestro.involucrados)
 
     if puntaje >= UMBRAL_ALERTA_HOSPITAL_DEGRADADO:
-        return DispatchRecommendation(
-            ambulancias=3,
-            paramedico=True,
-            helicoptero=False,
-            alerta_hospital=True,
-            nivel_alerta=NivelAlerta.ALERTA_HOSPITAL,
-            fundamento=(
-                "Modo degradado: heurística por geografía, franja horaria "
-                "y tipo de vehículo."
-            ),
+        base = 3
+        paramedico = True
+        alerta_hospital = True
+        nivel_alerta = NivelAlerta.ALERTA_HOSPITAL
+        fundamento = (
+            "Modo degradado: heurística por geografía, franja horaria "
+            "y tipo de vehículo."
         )
-    if puntaje >= UMBRAL_REFORZADO_DEGRADADO:
-        return DispatchRecommendation(
-            ambulancias=2,
-            paramedico=True,
-            helicoptero=False,
-            alerta_hospital=False,
-            nivel_alerta=NivelAlerta.REFORZADO,
-            fundamento="Modo degradado: heurística con puntaje de riesgo intermedio.",
-        )
+    elif puntaje >= UMBRAL_REFORZADO_DEGRADADO:
+        base = 2
+        paramedico = True
+        alerta_hospital = False
+        nivel_alerta = NivelAlerta.REFORZADO
+        fundamento = "Modo degradado: heurística con puntaje de riesgo intermedio."
+    else:
+        base = 1
+        paramedico = False
+        alerta_hospital = False
+        nivel_alerta = NivelAlerta.ESTANDAR
+        fundamento = "Modo degradado: sin factores de riesgo identificados."
+
+    ambulancias, recortado = _dimensionar_ambulancias(base, n_involucrados)
+
     return DispatchRecommendation(
-        ambulancias=1,
-        paramedico=False,
+        ambulancias=ambulancias,
+        paramedico=paramedico,
         helicoptero=False,
-        alerta_hospital=False,
-        nivel_alerta=NivelAlerta.ESTANDAR,
-        fundamento="Modo degradado: sin factores de riesgo identificados.",
+        alerta_hospital=alerta_hospital,
+        fundamento=(
+            fundamento
+            + _texto_dimensionamiento(ambulancias, n_involucrados, recortado)
+        ),
+        nivel_alerta=nivel_alerta,
     )
 
 
